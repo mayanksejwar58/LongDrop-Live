@@ -1,59 +1,135 @@
-"""ICE configuration for WebRTC.
 
-STUN helps peers discover candidate addresses. STUN is not a relay and cannot
-solve every carrier-grade NAT/firewall combination. Configure TURN for reliable
-mobile/cross-network connectivity.
+"""WebRTC ICE configuration with Metered Open Relay support."""
 
-Supported environment variables:
-  TURN_URL       comma-separated URLs, e.g. turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp
-  TURN_USERNAME  static TURN username (use with TURN_PASSWORD)
-  TURN_PASSWORD  static TURN password (use with TURN_USERNAME)
-  TURN_SECRET    coturn use-auth-secret shared secret (alternative to static credentials)
-"""
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import json
+import logging
 import os
 import time
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
+logger = logging.getLogger(__name__)
 
 STUN_URLS = [
     "stun:stun.l.google.com:19302",
     "stun:stun.cloudflare.com:3478",
 ]
 
+# Cache temporary TURN credentials in memory for five minutes.
+_CACHE = {"expires": 0.0, "servers": None}
+
+
+def get_metered_turn_servers() -> list[dict]:
+    app_name = os.getenv("METERED_APP_NAME", "").strip()
+    api_key = os.getenv("METERED_API_KEY", "").strip()
+
+    if not app_name or not api_key:
+        return []
+
+    if _CACHE["servers"] and time.time() < _CACHE["expires"]:
+        return _CACHE["servers"]
+
+    endpoint = (
+        f"https://{app_name}.metered.live/api/v1/turn/credentials?"
+        + urlencode({"apiKey": api_key})
+    )
+
+    request = Request(
+        endpoint,
+        headers={"Accept": "application/json"},
+    )
+
+    try:
+        with urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        if isinstance(data, dict):
+            data = data.get("iceServers", [])
+
+        if not isinstance(data, list):
+            raise ValueError("Metered returned an invalid ICE server list")
+
+        servers = [
+            item for item in data
+            if isinstance(item, dict)
+            and item.get("urls")
+        ]
+
+        if not any(
+            any(
+                url.startswith(("turn:", "turns:"))
+                for url in (
+                    item["urls"]
+                    if isinstance(item["urls"], list)
+                    else [item["urls"]]
+                )
+            )
+            for item in servers
+        ):
+            raise ValueError("Metered response contains no TURN server")
+
+        _CACHE["servers"] = servers
+        _CACHE["expires"] = time.time() + 300
+
+        logger.info("Metered TURN credentials loaded successfully.")
+        return servers
+
+    except Exception:
+        logger.exception("Could not retrieve Metered TURN credentials.")
+        return []
+
 
 def ice_servers() -> list[dict]:
-    servers: list[dict] = [{"urls": url} for url in STUN_URLS]
+    servers = [{"urls": url} for url in STUN_URLS]
+
+    # Preferred: Metered Open Relay with temporary API credentials.
+    metered = get_metered_turn_servers()
+
+    if metered:
+        servers.extend(metered)
+        return servers
+
+    # Alternative: manually supplied TURN username/password.
     raw_urls = os.getenv("TURN_URL", "").strip()
+
     if not raw_urls:
+        logger.warning("No TURN server configured. STUN only.")
         return servers
 
-    urls = [item.strip() for item in raw_urls.split(",") if item.strip()]
-    if not urls:
-        return servers
+    urls = [
+        item.strip()
+        for item in raw_urls.split(",")
+        if item.strip()
+    ]
 
-    static_username = os.getenv("TURN_USERNAME", "").strip()
-    static_password = os.getenv("TURN_PASSWORD", "")
-    if static_username and static_password:
+    username = os.getenv("TURN_USERNAME", "").strip()
+    password = os.getenv("TURN_PASSWORD", "")
+
+    if username and password:
         servers.append({
             "urls": urls,
-            "username": static_username,
-            "credential": static_password,
+            "username": username,
+            "credential": password,
             "credentialType": "password",
         })
         return servers
 
+    # Alternative: coturn REST API authentication.
     shared_secret = os.getenv("TURN_SECRET", "")
+
     if shared_secret:
-        # coturn REST authentication: username is an expiry timestamp and
-        # credential is Base64(HMAC-SHA1(shared_secret, username)). This SHA-1
-        # format is required by coturn's REST credential scheme; LongDrop data
-        # frames still use HMAC-SHA-256.
         username = str(int(time.time()) + 6 * 60 * 60)
-        digest = hmac.new(shared_secret.encode(), username.encode(), hashlib.sha1).digest()
+        digest = hmac.new(
+            shared_secret.encode(),
+            username.encode(),
+            hashlib.sha1,
+        ).digest()
+
         servers.append({
             "urls": urls,
             "username": username,
