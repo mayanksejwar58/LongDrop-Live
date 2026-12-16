@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>LongDrop Live - Private transfer</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <div class="brand-mark" aria-hidden="true">L</div>
+      <div>
+        <h1>LongDrop <span>Live</span></h1>
+        <p class="subheading">Private peer-to-peer file transfer</p>
+      </div>
+      <div class="crypto-pill"><span class="dot"></span>AES-256-GCM</div>
+    </header>
+
+    <section class="hero">
+      <p class="eyebrow">DIRECT · ENCRYPTED · ONE-TIME LINK</p>
+      <h2>Move big files.<br><span>Keep them private.</span></h2>
+      <p class="hero-copy">Your browser encrypts each chunk before it travels directly to the receiver. The signaling server introduces the devices but never receives the file or secret key.</p>
+    </section>
+
+    <section class="panel" id="pick" hidden>
+      <div class="panel-kicker">SENDER</div>
+      <h3>Choose a file</h3>
+      <label class="file-picker" for="file">
+        <span class="file-icon">＋</span>
+        <span><strong>Select a file</strong><small>Video, PDF, image, archive or any file</small></span>
+      </label>
+      <input id="file" type="file">
+      <p class="hint">Keep this browser tab open until the receiver has completed the transfer.</p>
+    </section>
+
+    <section class="panel" id="share" hidden>
+      <div class="panel-kicker">ONE-TIME INVITATION</div>
+      <h3>Share with your receiver</h3>
+      <label for="link">Private link - anyone with this link may access the transfer</label>
+      <input id="link" class="link-input" readonly autocomplete="off" spellcheck="false">
+      <div class="button-row">
+        <button id="copy" class="button secondary" type="button">Copy link</button>
+        <a id="whatsapp" class="button whatsapp" target="_blank" rel="noopener noreferrer">Share on WhatsApp</a>
+      </div>
+      <p class="hint">The secret is in the URL fragment after #. It is not sent to the signaling server. The link is consumed when the receiver accepts.</p>
+    </section>
+
+    <section class="panel" id="details" hidden>
+      <div class="panel-kicker">TRANSFER DETAILS</div>
+      <h3 id="fileinfo">Waiting for file details</h3>
+      <p class="hint">Accept only if you expected this file and trust the sender.</p>
+      <div class="button-row">
+        <button id="accept" class="button primary" type="button" hidden>Accept and save</button>
+        <button id="start" class="button primary" type="button" hidden>Start transfer</button>
+      </div>
+    </section>
+
+    <section class="panel progress-panel" id="progress" hidden>
+      <div class="panel-kicker">LIVE TRANSFER</div>
+      <div class="progress-heading"><strong id="percent">0%</strong><span id="speed">Measuring speed</span></div>
+      <progress id="bar" max="100" value="0"></progress>
+      <p id="amount" class="progress-detail"></p>
+      <p id="eta" class="progress-detail"></p>
+    </section>
+
+    <section class="panel security-panel" id="securityPanel">
+      <div class="panel-kicker">CRYPTOGRAPHY STATUS</div>
+      <h3>Security checks</h3>
+      <dl class="security-list">
+        <dt>Encryption</dt><dd id="encryption">Not started</dd>
+        <dt>SHA-256</dt><dd id="shaStatus">Waiting for transfer</dd>
+        <dt>HMAC-SHA-256</dt><dd id="hmacStatus">Waiting for transfer</dd>
+        <dt>Connection</dt><dd id="connection">Not connected</dd>
+        <dt>Transfer</dt><dd id="status" role="status" aria-live="polite">Loading LongDrop</dd>
+      </dl>
+      <div id="tamperAlert" class="tamper-alert" role="alert" hidden></div>
+      <a class="lab-link" href="/static/crypto-test.html">Open cryptography tamper-test lab →</a>
+    </section>
+
+    <footer>
+      <strong>LongDrop Live</strong>
+      <span>Learning project · Python + WebRTC + browser cryptography</span>
+      <p>Files travel directly between browsers when a direct route is possible. A TURN relay may carry encrypted packets if the network requires it. The signaling server does not store file contents.</p>
+    </footer>
+  </main>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
