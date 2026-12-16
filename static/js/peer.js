@@ -1,21 +1,63 @@
-// The direct browser-to-browser connection (WebRTC).
-// ICE candidates can arrive before the remote SDP is installed. Queue them
-// until setRemoteDescription() has completed, then add them in arrival order.
+// WebRTC connection manager with explicit offer/answer creation, ICE diagnostics,
+// and safe queuing of candidates that arrive before the remote description.
 export function createPeer({ iceServers, sendSignal, onChannel, onState }) {
-  const pc = new RTCPeerConnection({ iceServers });
+  const pc = new RTCPeerConnection({
+    iceServers,
+    iceCandidatePoolSize: 4,
+    bundlePolicy: 'max-bundle',
+  });
+
   const pendingCandidates = [];
   let remoteDescriptionReady = false;
   let closed = false;
+  let reportBusy = false;
+
+  async function reportState(source) {
+    if (closed || reportBusy) return;
+    reportBusy = true;
+    try {
+      const routeInfo = pc.connectionState === 'connected' ? await getSelectedRoute(pc) : null;
+      if (!closed) {
+        onState?.(pc.connectionState, routeInfo?.path || '', {
+          source,
+          iceConnectionState: pc.iceConnectionState,
+          iceGatheringState: pc.iceGatheringState,
+          signalingState: pc.signalingState,
+          localCandidateType: routeInfo?.localCandidateType || '',
+          remoteCandidateType: routeInfo?.remoteCandidateType || '',
+        });
+      }
+    } finally {
+      reportBusy = false;
+    }
+  }
 
   pc.onicecandidate = (event) => {
-    if (event.candidate && !closed) sendSignal({ candidate: event.candidate });
+    if (event.candidate && !closed) {
+      try {
+        sendSignal({ candidate: event.candidate });
+      } catch (error) {
+        onState?.(pc.connectionState, '', { source: 'signaling-send', error: error.message });
+      }
+    }
   };
+
+  pc.onicecandidateerror = (event) => {
+    onState?.(pc.connectionState, '', {
+      source: 'ice-candidate-error',
+      iceConnectionState: pc.iceConnectionState,
+      iceGatheringState: pc.iceGatheringState,
+      errorCode: event.errorCode,
+      errorText: event.errorText || 'ICE candidate gathering error',
+      url: event.url || '',
+    });
+  };
+
   pc.ondatachannel = (event) => onChannel(event.channel);
-  pc.onconnectionstatechange = async () => {
-    const state = pc.connectionState;
-    const path = state === 'connected' ? await route(pc) : '';
-    if (!closed) onState(state, path);
-  };
+  pc.onconnectionstatechange = () => { void reportState('connection'); };
+  pc.oniceconnectionstatechange = () => { void reportState('ice'); };
+  pc.onicegatheringstatechange = () => { void reportState('gathering'); };
+  pc.onsignalingstatechange = () => { void reportState('signaling'); };
 
   async function flushCandidates() {
     while (pendingCandidates.length && remoteDescriptionReady && !closed) {
@@ -25,11 +67,14 @@ export function createPeer({ iceServers, sendSignal, onChannel, onState }) {
   }
 
   return {
-    // Sender only: create the data channel and make the offer.
+    // The sender creates the ordered, reliable DataChannel and publishes an offer.
     async call() {
+      if (closed) throw new Error('Peer connection is already closed');
       onChannel(pc.createDataChannel('file', { ordered: true }));
-      await pc.setLocalDescription();
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
       sendSignal({ description: pc.localDescription });
+      await reportState('offer-created');
     },
 
     async handleSignal({ description, candidate }) {
@@ -41,40 +86,62 @@ export function createPeer({ iceServers, sendSignal, onChannel, onState }) {
         await flushCandidates();
 
         if (description.type === 'offer') {
-          await pc.setLocalDescription(); // creates the answer
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
           sendSignal({ description: pc.localDescription });
         }
-      } else if (candidate) {
-        if (!remoteDescriptionReady) {
-          pendingCandidates.push(candidate);
-        } else {
-          await pc.addIceCandidate(candidate);
-        }
+        await reportState('remote-description');
+      }
+
+      if (candidate) {
+        if (!remoteDescriptionReady) pendingCandidates.push(candidate);
+        else await pc.addIceCandidate(candidate);
       }
     },
 
+    getState() {
+      return {
+        connectionState: pc.connectionState,
+        iceConnectionState: pc.iceConnectionState,
+        iceGatheringState: pc.iceGatheringState,
+        signalingState: pc.signalingState,
+      };
+    },
+
     close() {
+      if (closed) return;
       closed = true;
       pendingCandidates.length = 0;
-      pc.close();
+      pc.onicecandidate = null;
+      pc.onicecandidateerror = null;
+      pc.ondatachannel = null;
+      pc.onconnectionstatechange = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onicegatheringstatechange = null;
+      pc.onsignalingstatechange = null;
+      try { pc.close(); } catch { /* already closed */ }
     },
   };
 }
 
-// Is the selected path direct or through a TURN relay?
-async function route(pc) {
+async function getSelectedRoute(pc) {
   try {
     const stats = await pc.getStats();
     for (const item of stats.values()) {
-      if (item.type === 'transport' && item.selectedCandidatePairId) {
-        const pair = stats.get(item.selectedCandidatePairId);
-        const relayed = [pair?.localCandidateId, pair?.remoteCandidateId]
-          .some((id) => id && stats.get(id)?.candidateType === 'relay');
-        return relayed ? 'through TURN relay' : 'direct';
-      }
+      if (item.type !== 'transport' || !item.selectedCandidatePairId) continue;
+      const pair = stats.get(item.selectedCandidatePairId);
+      if (!pair) continue;
+      const local = stats.get(pair.localCandidateId);
+      const remote = stats.get(pair.remoteCandidateId);
+      const relayed = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+      return {
+        path: relayed ? 'TURN relay' : 'direct P2P',
+        localCandidateType: local?.candidateType || '',
+        remoteCandidateType: remote?.candidateType || '',
+      };
     }
   } catch {
-    // The connection can be valid even when route statistics are unavailable.
+    // Route statistics are diagnostic only; they must not break a valid connection.
   }
-  return '';
+  return { path: 'connected (route details unavailable)' };
 }

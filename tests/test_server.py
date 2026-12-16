@@ -47,7 +47,8 @@ def test_health_does_not_claim_file_storage():
 def test_turn_credentials_appear_when_configured(monkeypatch):
     monkeypatch.setenv("TURN_URL", "turn:example.org:3478")
     monkeypatch.setenv("TURN_SECRET", "test-secret")
-    turn = client.get("/config").json()["iceServers"][1]
+    servers = client.get("/config").json()["iceServers"]
+    turn = next(item for item in servers if "username" in item)
     assert turn["username"].isdigit() and turn["credential"]
 
 

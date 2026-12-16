@@ -3,7 +3,8 @@ import { sha256, equalBytes } from './crypto.js';
 import { createMeter } from './stats.js';
 import { $, show, setStatus, setEncryption, setShaStatus, setHmacStatus, setTamper, showFile, showProgress } from './ui.js';
 
-const ACK_BYTES = 512 * 1024;
+const ACK_BYTES = 256 * 1024;
+const ACK_INTERVAL_MS = 500;
 const MEMORY_LIMIT = 500 * 1024 * 1024;
 const DIGEST_BYTES = 32;
 
@@ -15,6 +16,7 @@ export function createReceiver({ onComplete }) {
   let parts = [];
   let received = 0;
   let lastAck = 0;
+  let lastAckAt = 0;
   let verifiedChunks = 0;
   let accepted = false;
   let peerAuthenticated = false;
@@ -38,11 +40,18 @@ export function createReceiver({ onComplete }) {
       return;
     }
 
-    // Send Accept through the encrypted DataChannel. The sender will redeem
-    // the one-time invitation only after this frame passes HMAC and AES-GCM.
     show('accept', false);
-    setStatus('Waiting for sender to authenticate Accept and redeem the one-time link…');
+    setStatus('Waiting for sender to authenticate your acceptance…');
     await channel.sendJson({ type: 'accept' });
+  }
+
+  async function sendAck(force = false) {
+    if (!channel?.isOpen() || received === lastAck) return;
+    const now = performance.now();
+    if (!force && received - lastAck < ACK_BYTES && now - lastAckAt < ACK_INTERVAL_MS) return;
+    lastAck = received;
+    lastAckAt = now;
+    await channel.sendJson({ type: 'ack', received });
   }
 
   async function write(payload) {
@@ -57,7 +66,11 @@ export function createReceiver({ onComplete }) {
       throw new Error('SHA-256 verification failed: chunk content was modified or corrupted');
     }
 
+    if (bytes.byteLength > 32 * 1024) throw new Error('Received chunk exceeds the negotiated chunk size');
     if (received + bytes.byteLength > meta.size) throw new Error('Unexpected data beyond declared file size');
+
+    // Acknowledge only after authenticated bytes have been written to disk or
+    // accepted into the browser's bounded-memory fallback.
     if (writer) await writer.write(bytes);
     else parts.push(bytes.slice());
 
@@ -67,16 +80,12 @@ export function createReceiver({ onComplete }) {
     if (verifiedChunks === 1 || verifiedChunks % 128 === 0 || verifiedChunks === meta.totalChunks) {
       setShaStatus(`SHA-256 verified for ${verifiedChunks}/${meta.totalChunks} chunks`);
     }
-    if (verifiedChunks === 1) setStatus('Receiving encrypted chunks; integrity checks are passing');
-    if (now - lastProgressPaint >= 200 || received === meta.size) {
-      showProgress(meter.update(received), writer ? 'received, authenticated and written to disk' : 'received, authenticated and buffered in memory');
+    if (verifiedChunks === 1) setStatus('Receiving encrypted chunks. Authentication checks are passing.');
+    if (now - lastProgressPaint >= 150 || received === meta.size) {
+      showProgress(meter.update(received), writer ? 'authenticated and written to disk' : 'authenticated and buffered in memory');
       lastProgressPaint = now;
     }
-
-    if (received - lastAck >= ACK_BYTES) {
-      lastAck = received;
-      await channel.sendJson({ type: 'ack', received });
-    }
+    await sendAck(false);
   }
 
   async function finish(message) {
@@ -87,12 +96,7 @@ export function createReceiver({ onComplete }) {
       throw new Error('Final transfer manifest does not match the received file');
     }
 
-    // Send a final acknowledgement even if the last chunk did not reach ACK_BYTES.
-    if (lastAck !== received) {
-      lastAck = received;
-      await channel.sendJson({ type: 'ack', received });
-    }
-
+    await sendAck(true);
     if (writer) {
       await writer.close();
       writer = null;
@@ -107,7 +111,7 @@ export function createReceiver({ onComplete }) {
     }
 
     showProgress(meter.update(received), 'authenticated and saved');
-    setStatus('Completed: SHA-256, HMAC-SHA-256 and AES-GCM checks passed');
+    setStatus('Completed: SHA-256, HMAC-SHA-256 and AES-GCM checks passed.');
     await channel.sendJson({ type: 'complete', received, chunks: verifiedChunks });
     onComplete();
   }
@@ -116,7 +120,7 @@ export function createReceiver({ onComplete }) {
     async ready(secure) {
       channel = secure;
       setEncryption('AES-256-GCM key established; waiting for authenticated peer message');
-      setShaStatus('Waiting for first chunk');
+      setShaStatus('Waiting for first file chunk');
       setHmacStatus('HMAC-SHA-256 frame verification enabled');
       await channel.sendJson({ type: 'hello' });
     },
@@ -126,7 +130,10 @@ export function createReceiver({ onComplete }) {
       if (message.type === 'accept-confirm') {
         accepted = true;
         meter = createMeter(meta.size);
-        setStatus('One-time link redeemed. Receiver authenticated and ready.');
+        lastAckAt = performance.now();
+        show('progress');
+        showProgress(meter.update(0), 'waiting for first authenticated chunk');
+        setStatus('One-time link redeemed. Receiver authenticated and ready to receive.');
         return;
       }
       if (message.type === 'reject') {
@@ -159,12 +166,12 @@ export function createReceiver({ onComplete }) {
         showFile(meta.name, meta.size);
         show('accept');
         $('accept').onclick = accept;
-        setStatus('Review the file and accept only if you expected it. The link is consumed on acceptance.');
+        setStatus('Review the file and accept only if you expected it. The one-time link is consumed on acceptance.');
       }
     },
     async peerClosedBeforeAuthentication() {
       if (!peerAuthenticated) {
-        setTamper('PEER AUTHENTICATION NOT COMPLETED: the link secret may be wrong or the connection was interrupted before HMAC verification. No file was written.');
+        setTamper('PEER AUTHENTICATION NOT COMPLETED: wrong link key or connection interrupted before verification. No file was written.');
       }
     },
     async abort() {
